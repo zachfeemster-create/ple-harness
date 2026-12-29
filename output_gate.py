@@ -33,7 +33,14 @@ def paths_from_instruction(instruction: str, workdir: str) -> list[str]:
             elif path.startswith(root.rstrip("/")+"/"):relative=path[len(root.rstrip("/")+"/"):]
             else:continue
         else:relative=path
-        if not relative.startswith(("output/","submission/","deliverables/")):
+        # Deliverable folders are not always at the workdir root: tasks may
+        # nest them (files/<project>/output/solution.py) with the workdir
+        # set to an ancestor. Accept an output/submission/deliverables
+        # segment anywhere in the relative path, but never an input tree.
+        segments=relative.split("/")
+        if "input" in segments or "inputs" in segments:
+            continue
+        if not any(s in ("output","submission","deliverables") for s in segments[:-1]):
             continue
         if relative not in result:
             result.append(relative)

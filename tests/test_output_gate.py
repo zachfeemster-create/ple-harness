@@ -21,6 +21,14 @@ class OutputGateTests(unittest.TestCase):
         text="Read input/task.pdf. Write final deliverable to `/app/a/output/submission.zip`. Save `output/submission.zip` and `output/model.ifc`."
         self.assertEqual(gate.paths_from_instruction(text, "/app/a"),
                          ["output/submission.zip","output/model.ifc"])
+    def test_nested_output_segment(self):
+        # Workdir may be an ancestor of the deliverable folder.
+        text="Write `/app/files/proj/output/solution.py` and `files/proj/output/report.docx`. Read `files/proj/input/data.csv`."
+        self.assertEqual(gate.paths_from_instruction(text, "/app"),
+                         ["files/proj/output/solution.py","files/proj/output/report.docx"])
+        text2="Save to `/filesystem/proj/output/submission.zip`."
+        self.assertEqual(gate.paths_from_instruction(text2, "/filesystem"),
+                         ["proj/output/submission.zip"])
     def test_no_input_or_traversal(self):
         text="Read `input/a.pdf` and `/etc/passwd`. Write `output/../../x.zip`; also see `/other/output/x.ifc`."
         self.assertEqual(gate.paths_from_instruction(text, "/app/a"),[])
