@@ -42,6 +42,7 @@ import tempfile
 from typing import Any
 
 import taskbridge
+import output_gate
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -51,6 +52,7 @@ THINKING = "max"
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
+RECOVERY_RESERVE_SEC = 900
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -67,8 +69,9 @@ NOTE = (
     "The primary outcome is the exact requested deliverable files, not a description of a solution. "
     "PHASE 1 — READ AND PLAN: Read the complete task instruction; inspect the supplied files and available task MCP tools. Identify every mandatory deliverable, exact destination, format and acceptance test. "
     "PHASE 2 — PRODUCE EARLY: Create an initial valid deliverable at the required path before spending the run on optional research or refinements. If the task asks for submission.zip, actually create the ZIP. If the task asks for an IFC, PDF or other generated output, run the generator and save the generated file; a script alone is not a substitute unless the instructions explicitly say so. "
-    "PHASE 3 — VERIFY AND IMPROVE: Check calculations, units, assumptions, referenced drawings and constraints. Use actual input data and run available validators or tests. For tasks involving connected apps, prefer the supplied MCP tools and verified accessible records over guessing API credentials or chasing unrelated resources. Make incremental improvements while preserving the required deliverables. "
+    "PHASE 3 — VERIFY AND IMPROVE: Check calculations, units, assumptions, referenced drawings and constraints. Use actual input data and run available validators or tests. If a generator script is itself the deliverable, execute it with the specified interface and verify its generated result and independent constraints; do not assume a locally generated file is the graded artifact. For tasks involving connected apps, prefer the supplied MCP tools and verified accessible records over guessing API credentials or chasing unrelated resources. Make incremental improvements while preserving the required deliverables. "
     "PHASE 4 — CLOSE: Before the task ends, check that EACH required path exists, is nonempty, has the required type and is readable. For ZIPs, test the archive and inspect its entries; for generated models, confirm the actual generated file exists. Re-read the task's output contract. Reserve time for these checks and a concise final answer naming files and what was verified. "
+    "Treat safety, applicable standards, feasibility and other hard requirements as gates. Resolve conflicting requirements against the supplied project record; never certify an unverified design. Improve efficiency or cost only while preserving hard constraints. Use known dimensions and units, retain unresolved uncertainty explicitly. "
     "If blocked, produce the best honest partial deliverable instead of using the entire remaining run on investigation. Never claim a file or check succeeded without verifying it. Do not ask the participant routine clarification questions. "
 )
 
@@ -156,6 +159,7 @@ def configure(
       "defaultProjectTrust": "never",
       "quietStartup": True,
       "cacheWarming": "off",
+      "httpIdleTimeoutMs": 3600000,
       "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
   }
   (agent_dir / "settings.json").write_text(json.dumps(settings))
@@ -172,6 +176,7 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.last_reason = None
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -182,6 +187,7 @@ class Run:
     kind, message = event.get("type"), event.get("message") or {}
     if kind == "message_end" and message.get("role") == "assistant":
       self.replies += 1
+      self.last_reason = message.get("stopReason")
       text = "\n".join(
           b.get("text", "")
           for b in message.get("content") or []
@@ -285,7 +291,10 @@ async def solve(session: taskbridge.Session) -> str:
           "--append-system-prompt",
           NOTE.format(workdir=session.workdir),
       ]
+      candidates = output_gate.paths_from_instruction(session.instruction, session.workdir)
       run = Run(session, model)
+      # Preserve a bounded late-stage budget; the runner shrinks reserve for
+      # short tasks. A successful first pass incurs no extra model request.
       done = await taskbridge.run_process(
           argv,
           session,
@@ -293,12 +302,46 @@ async def solve(session: taskbridge.Session) -> str:
           cwd=str(work),
           on_line=run.on_line,
           stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
+          stop_before_sec=RECOVERY_RESERVE_SEC,
           log_prefix="pi: ",
       )
-  if not run.replies:
-    raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
-    )
-  return session.final_message or "(pi stopped without a final message)"
+      status = dict.fromkeys(candidates,"unknown")
+      left = session.time_left()
+      if not session.cancelled.is_set() and (left is None or left > 45):
+        status = await output_gate.audit(session, candidates)
+      incomplete = bool(done.stopped or done.code != 0 or not run.replies
+                        or run.last_reason in ("toolUse","toolCalls","error","length"))
+      if not session.cancelled.is_set() and output_gate.should_recover(
+          status, incomplete, session.time_left()):
+        # Restart using the original instruction and observed output status
+        # only, never the grader or historical dev artifacts. The existing
+        # task workdir remains intact. Failure to confirm is not success.
+        report = output_gate.audit_note(status) or "No explicit file paths were identified; re-read all deliverables and application actions."
+        await session.log("One bounded recovery pass: " + report[:1500])
+        recovery_prompt = (
+            session.instruction + "\n\nRECOVERY PASS: The initial attempt may be incomplete.\n"
+            + report + "\nInspect your existing files and actual application state first. "
+            "Do not invent completion or replace a valid output unnecessarily. "
+            "Finish actual required artifacts/actions, verify the exact paths and formats, "
+            "and honestly report unresolved constraints. If the task requests a generated model, produce it; if it grades the generator, verify the generator runs and produces the required model. "
+            "Prioritize completing the requested work within the remaining time."
+        )
+        done = await taskbridge.run_process(
+            argv, session, env=env, cwd=str(work), on_line=run.on_line,
+            stdin=recovery_prompt.encode(), stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi-recovery: ",
+        )
+        left=session.time_left()
+        if not session.cancelled.is_set() and (left is None or left>45):
+          status=await output_gate.audit(session,candidates)
+        else:
+          status=dict.fromkeys(candidates,"unknown")
+      if not run.replies:
+        raise RuntimeError(f"pi exited with {done.code} before the model answered: {done.stderr[-2000:]}")
+      result=session.final_message or "(pi stopped without a final message)"
+      if done.stopped or done.code != 0:
+        result += "\nRun ended before normal completion; the output may be partial."
+      report=output_gate.audit_note(status)
+      if report:
+        result += "\n\n" + report
+      return result

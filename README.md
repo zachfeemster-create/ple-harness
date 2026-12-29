@@ -1,3 +1,7 @@
+# Sprint candidate — not submission-ready
+
+The code is an offline-tested experiment. The historical starter artifacts remain on the original refs; they are not fresh outputs for this modified harness. Generate authentic dev artifacts before any submission. See [sprint evidence](docs/sprint-2026-12-29.md).
+
 # Submission template: Pi on Claude Opus 5.5
 
 A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/claude-opus-5-5`.
