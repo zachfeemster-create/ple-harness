@@ -177,6 +177,7 @@ class Run:
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
     self.last_reason = None
+    self.text_replies = 0
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -194,6 +195,7 @@ class Run:
           if b.get("type") == "text"
       )
       if text.strip():
+        self.text_replies += 1
         self.session.final_message = text.strip()
       if message.get("stopReason") == "error":
         await self.session.log(
@@ -311,6 +313,7 @@ async def solve(session: taskbridge.Session) -> str:
         status = await output_gate.audit(session, candidates)
       incomplete = bool(done.stopped or done.code != 0 or not run.replies
                         or run.last_reason in ("toolUse","toolCalls","error","length"))
+      recovery_no_answer = False
       if not session.cancelled.is_set() and output_gate.should_recover(
           status, incomplete, session.time_left()):
         # Restart using the original instruction and observed output status
@@ -326,11 +329,13 @@ async def solve(session: taskbridge.Session) -> str:
             "and honestly report unresolved constraints. If the task requests a generated model, produce it; if it grades the generator, verify the generator runs and produces the required model. "
             "Prioritize completing the requested work within the remaining time."
         )
+        text_before_recovery = run.text_replies
         done = await taskbridge.run_process(
             argv, session, env=env, cwd=str(work), on_line=run.on_line,
             stdin=recovery_prompt.encode(), stop_before_sec=STOP_BEFORE_SEC,
             log_prefix="pi-recovery: ",
         )
+        recovery_no_answer = run.text_replies == text_before_recovery
         left=session.time_left()
         if not session.cancelled.is_set() and (left is None or left>45):
           status=await output_gate.audit(session,candidates)
@@ -339,6 +344,8 @@ async def solve(session: taskbridge.Session) -> str:
       if not run.replies:
         raise RuntimeError(f"pi exited with {done.code} before the model answered: {done.stderr[-2000:]}")
       result=session.final_message or "(pi stopped without a final message)"
+      if recovery_no_answer:
+        result = "Recovery did not produce a fresh assistant answer. Treat the earlier completion claim as unverified."
       if done.stopped or done.code != 0:
         result += "\nRun ended before normal completion; the output may be partial."
       report=output_gate.audit_note(status)

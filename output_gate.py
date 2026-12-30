@@ -94,9 +94,18 @@ for name in json.loads(sys.argv[1]):
                 tail=f.read()
             if not first.startswith(b'%PDF-') or b'%%EOF' not in tail:
                 out[name]='invalid-pdf';continue
-        elif ext=='.json' and p.stat().st_size<=16*1024*1024:
+        elif ext=='.json':
+            if p.stat().st_size>16*1024*1024:
+                out[name]='unknown';continue
             try:json.loads(p.read_text(encoding='utf-8'))
             except (ValueError,UnicodeError):out[name]='invalid-json';continue
+        elif ext=='.py':
+            if p.stat().st_size>2*1024*1024:
+                out[name]='unknown';continue
+            # Validate syntax in the task container's interpreter, without
+            # importing, running, or writing bytecode for the deliverable.
+            try:compile(p.read_bytes(),name,'exec')
+            except (SyntaxError,ValueError,UnicodeError):out[name]='invalid-python';continue
         out[name]='checked'
     except (OSError,ValueError,RuntimeError):
         out[name]='unknown'
@@ -114,7 +123,7 @@ async def audit(session, paths: list[str]) -> dict[str,str]:
         output=res.get("output","")
         data=json.loads(output.strip().splitlines()[-1])
         if not isinstance(data,dict):return unknown
-        allowed={"checked","missing","empty","not-file","invalid-archive","invalid-ifc","invalid-pdf","invalid-json","outside-workdir","unknown"}
+        allowed={"checked","missing","empty","not-file","invalid-archive","invalid-ifc","invalid-pdf","invalid-json","invalid-python","outside-workdir","unknown"}
         return {k:data.get(k) if data.get(k) in allowed else "unknown" for k in paths}
     except (Exception, asyncio.TimeoutError):
         return unknown
